@@ -1,24 +1,83 @@
-name: Full Flutter CI
+name: Custom RustDesk Build
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths-ignore:
-    - "docs/**"
-    - "README.md"
-  push:
-    branches:
-      - master
-    paths-ignore:
-      - ".github/**"
-      - "docs/**"
-      - "README.md"
-      - "res/**"
-      - "appimage/**"
-      - "flatpak/**"
 
 jobs:
-  run-ci:
-    uses: ./.github/workflows/flutter-build.yml
-    with:
-      upload-artifact: false
+  build-windows:
+    name: Build RustDesk Windows
+    runs-on: windows-2022
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          choco install -y nasm wget
+          wget https://github.com/nasm/nasm/releases/download/2.16.03/nasm-2.16.03-win64.zip -OutFile nasm.zip
+          Expand-Archive nasm.zip -DestinationPath C:\nasm
+          echo "C:\nasm\nasm-2.16.03" | Out-File -Append $env:GITHUB_PATH
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+        with:
+          channel: stable
+          flutter-version: 3.24.5
+
+      - name: Replace engine with rustdesk custom flutter engine
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          $flutterRoot = (Get-Command flutter).Source | Split-Path | Split-Path
+          Move-Item -Force windows-x64-release/* "$flutterRoot\bin\cache\artifacts\engine\windows-x64-release\" -ErrorAction SilentlyContinue
+
+      - name: Patch flutter
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a9d8
+        with:
+          toolchain: "1.75"
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          $VCPKG_ROOT = "C:\vcpkg"
+          & "$VCPKG_ROOT\vcpkg.exe" install libvpx:x64-windows-static libyuv:x64-windows-static opus:x64-windows-static aom:x64-windows-static
+
+      - name: Generate bridge files
+        shell: bash
+        run: |
+          cargo install flutter_rust_bridge_codegen --version 1.80.1 --locked
+          flutter pub get
+          dart run flutter_rust_bridge_codegen generate
+
+      - name: Build rustdesk
+        run: |
+          python .\build.py --portable --flutter --skip-portable-pack --hwcodec
+
+      - name: List build output
+        run: |
+          Get-ChildItem -Path rustdesk -Recurse | Select-Object FullName, Length | Format-Table
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rustdesk-windows-x64
+          path: rustdesk/

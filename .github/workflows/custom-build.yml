@@ -1,30 +1,94 @@
-name: Custom RustDesk Build
+name: Custom RustDesk Windows Build
 
 on:
   workflow_dispatch:
 
+env:
+  SCITER_RUST_VERSION: "1.75"
+  RUST_VERSION: "1.75"
+  FLUTTER_VERSION: "3.24.5"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  VERSION: "1.4.9"
+
 jobs:
-  build-windows:
-    name: Build RustDesk Windows
-    runs-on: windows-2022
+  generate-bridge:
+    name: Generate Flutter-Rust Bridge
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           submodules: recursive
 
-      - name: Install dependencies
-        run: |
-          choco install -y nasm wget
-          wget https://github.com/nasm/nasm/releases/download/2.16.03/nasm-2.16.03-win64.zip -OutFile nasm.zip
-          Expand-Archive nasm.zip -DestinationPath C:\nasm
-          echo "C:\nasm\nasm-2.16.03" | Out-File -Append $env:GITHUB_PATH
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
 
-      - name: Set up Flutter
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          prefix-key: bridge-gen
+
+      - name: Install flutter
         uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
         with:
-          channel: stable
-          flutter-version: 3.24.5
+          channel: "stable"
+          flutter-version: "3.22.3"
+          architecture: x64
+
+      - name: Generate bridge
+        run: |
+          flutter pub get
+          dart run flutter_rust_bridge_codegen generate
+
+      - name: Upload bridge artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: bridge-artifact
+          path: |
+            flutter/lib/generated_bridge/
+            rust/src/bridge/
+            src/bridge_ffi.rs
+            src/bridge_generated.rs
+            src/bridge_generated.io.rs
+            src/bridge_generated.web.rs
+
+  build-windows:
+    name: Build RustDesk Windows x64
+    needs: generate-bridge
+    runs-on: windows-2022
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          submodules: recursive
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
+        with:
+          version: "15.0.6"
+
+      - name: Install flutter
+        id: flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
 
       - name: Replace engine with rustdesk custom flutter engine
         run: |
@@ -33,51 +97,109 @@ jobs:
           Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
           $flutterRoot = (Get-Command flutter).Source | Split-Path | Split-Path
-          Move-Item -Force windows-x64-release/* "$flutterRoot\bin\cache\artifacts\engine\windows-x64-release\" -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "$flutterRoot\bin\cache\artifacts\engine\windows-x64-release" | Out-Null
+          Copy-Item -Recurse -Force windows-x64-release\* "$flutterRoot\bin\cache\artifacts\engine\windows-x64-release\"
 
       - name: Patch flutter
         shell: bash
         run: |
           cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
           cd $(dirname $(dirname $(which flutter)))
-          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          if [[ "3.24.5" == ${{ env.FLUTTER_VERSION }} ]]; then
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a9d8
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
         with:
-          toolchain: "1.75"
+          toolchain: ${{ env.SCITER_RUST_VERSION }}
           targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
 
-      - name: Setup vcpkg
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          prefix-key: windows-build
+
+      - name: Setup vcpkg with Github Actions binary cache
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
         with:
           vcpkgDirectory: C:\vcpkg
-          vcpkgGitCommitId: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
 
       - name: Install vcpkg dependencies
         env:
           VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
         run: |
-          $VCPKG_ROOT = "C:\vcpkg"
-          & "$VCPKG_ROOT\vcpkg.exe" install libvpx:x64-windows-static libyuv:x64-windows-static opus:x64-windows-static aom:x64-windows-static
+          if ! $VCPKG_ROOT/vcpkg install libvpx:x64-windows-static libyuv:x64-windows-static opus:x64-windows-static aom:x64-windows-static --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+              echo "$_1:"
+              echo "======"
+              cat "$_1"
+              echo "======"
+              echo ""
+            done
+            exit 1
+          fi
 
-      - name: Generate bridge files
+      - name: Build rustdesk (EXE)
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec
+          $flutterArch = "x64"
+          Move-Item -Force ./flutter/build/windows/$flutterArch/runner/Release ./rustdesk
+
+      - name: Download usbmmidd_v2
+        run: |
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          Expand-Archive usbmmidd_v2.zip -DestinationPath .
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse -ErrorAction SilentlyContinue
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat" -ErrorAction SilentlyContinue
+          Move-Item -Force .\usbmmidd_v2 ./rustdesk
+
+      - name: Build self-extracted portable executable
         shell: bash
         run: |
-          cargo install flutter_rust_bridge_codegen --version 1.80.1 --locked
-          flutter pub get
-          dart run flutter_rust_bridge_codegen generate
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          popd
+          mkdir -p ./SignOutput
+          Move-Item -Force ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-x64.exe
 
-      - name: Build rustdesk
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
+
+      - name: Build msi
         run: |
-          python .\build.py --portable --flutter --skip-portable-pack --hwcodec
+          Push-Location ./res/msi
+          python preprocess.py --arp -d ../../rustdesk
+          nuget restore msi.sln
+          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
+          Move-Item $msi.FullName ../../SignOutput/rustdesk-${{ env.VERSION }}-x64.msi
+          sha256sum ../../SignOutput/rustdesk-*.msi
+          Pop-Location
 
-      - name: List build output
+      - name: List output
         run: |
-          Get-ChildItem -Path rustdesk -Recurse | Select-Object FullName, Length | Format-Table
+          Get-ChildItem -Path rustdesk -Recurse | Select-Object FullName, Length | Format-Table -AutoSize
+          Get-ChildItem -Path SignOutput -Recurse | Select-Object FullName, Length | Format-Table -AutoSize
 
-      - name: Upload artifact
+      - name: Upload EXE
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-windows-x64
+          name: rustdesk-windows-x64-exe
+          path: SignOutput/rustdesk-*.exe
+
+      - name: Upload MSI
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rustdesk-windows-x64-msi
+          path: SignOutput/rustdesk-*.msi
+
+      - name: Upload raw rustdesk folder
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rustdesk-windows-x64-raw
           path: rustdesk/

@@ -42,8 +42,8 @@ jobs:
         run: |
           cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
 
-      - name: Run flutter pub get
-        run: pushd flutter && flutter pub get && popd
+      - name: Run sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml && pushd flutter && flutter pub get && popd
+        run: pushd flutter && sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml && pushd flutter && flutter pub get && popd && popd
 
       - name: Run flutter rust bridge
         run: |

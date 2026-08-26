@@ -1,3 +1,4 @@
+# Trigger fresh workflow run - Wed Aug 26 05:01:12 UTC 2026
 name: Custom RustDesk Windows Build
 
 on:
